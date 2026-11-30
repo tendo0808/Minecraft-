@@ -1,0 +1,577 @@
+﻿================================================================================
+ GUIA COMPLETA: SERVIDOR DE MINECRAFT MODDED EN AWS CON TERRAFORM
+ Modpack: COBBLEVERSE (CurseForge) - 5 jugadores - ~120 mods
+ Region: us-east-1 - Instancia: t3.xlarge (16 GB)
+ Estrategia: creditos del plan AWS Free (hasta USD 200 / 6 meses)
+================================================================================
+
+--------------------------------------------------------------------------------
+ 0. LEE ESTO PRIMERO (MUY IMPORTANTE)
+--------------------------------------------------------------------------------
+
+Este servidor NO es gratis para siempre. El plan "AWS Free" de 2026 funciona asi:
+
+  * Te dan USD 100 al crear la cuenta y puedes ganar hasta USD 100 mas.
+  * El plan dura MAXIMO 6 MESES o hasta que se acaben los creditos.
+  * Al terminar, la cuenta se CIERRA sola y tus recursos se borran a los 90 dias.
+  * No se cobra nada mientras uses el plan Free (a menos que te pases a Paid).
+
+Un servidor de 120 mods para 5 jugadores necesita 8-16 GB de RAM. Las instancias
+"gratis" de AWS tienen 1-2 GB y NO alcanzan. Por eso usamos:
+
+  * t3.xlarge (4 vCPU, 16 GB RAM) -> aprox USD 0.167 por hora.
+  * Auto-apagado por inactividad a los 30 minutos sin jugadores.
+  * Backups en S3 y volumen EBS para el mundo.
+
+Costo estimado (con el servidor usado ~3 horas/dia):
+  * Computo: ~90 h/mes x USD 0.167  = ~USD 15.0
+  * Disco EBS datos 50 GB           = ~USD  4.0
+  * Disco EBS raiz 30 GB            = ~USD  2.4
+  * IP elastica (IPv4 publica)      = ~USD  3.6
+  * Backups S3 (retencion 14 dias)  = ~USD  1-2
+  * TOTAL aproximado                = ~USD 26/mes
+Con USD 200 tienes para los 6 meses, siempre que apagues cuando no jueguen.
+
+Si lo dejas 24/7: ~USD 133/mes -> los creditos se acaban en ~1.5 meses.
+
+AVISO DE SEGURIDAD:
+  * La API key de CurseForge que compartiste por chat ya quedo guardada en
+    terraform/terraform.tfvars. Cuando termines de montar todo, ROTALA en
+    https://console.curseforge.com y actualiza el archivo, porque fue escrita
+    en un chat.
+  * terraform.tfvars contiene un secreto y esta excluido por .gitignore.
+    No lo subas a Git ni lo compartas. El estado (terraform.tfstate) tambien
+    contiene la key: no lo compartas.
+
+--------------------------------------------------------------------------------
+ 1. QUE SE VA A CREAR (ARQUITECTURA)
+--------------------------------------------------------------------------------
+
+  Tu PC (Windows)
+     |
+     |  Terraform + AWS CLI
+     v
+  AWS us-east-1
+     |
+     +-- VPC propia + subred publica + Internet Gateway (gratis)
+     |
+     +-- EC2 t3.xlarge (Ubuntu 24.04)
+     |     +-- Docker + itzg/minecraft-server:java21
+     |     +-- Modpack Cobbleverse descargado desde CurseForge
+     |     +-- Volumen EBS de 50 GB en /opt/minecraft (mundo persistente)
+     |     +-- IP elastica fija (no cambia al apagar/encender)
+     |     +-- Auto-apagado por inactividad (RCON)
+     |     +-- Backup diario a S3
+     |
+     +-- Security Group: 25565/TCP abierto (Minecraft), 24454/UDP (voz)
+     +-- IAM Role + SSM: administracion sin abrir SSH
+     +-- SSM Parameter Store: API key y password RCON cifrados
+     +-- S3: backups del mundo
+     +-- Budgets: alertas de gasto (lo configuras a mano)
+
+Puerto de juego: 25565 TCP. La IP la entrega Terraform al final.
+
+--------------------------------------------------------------------------------
+ 2. REQUISITOS PREVIOS
+--------------------------------------------------------------------------------
+
+En tu PC (Windows 10/11):
+  * Terraform (ya lo tienes: v1.14.2).
+  * AWS CLI v2 (ya lo tienes).
+  * Opcional Git.
+  * Cliente de Minecraft Java + la app de CurseForge para instalar el modpack.
+
+Cuentas:
+  * Una cuenta de AWS NUEVA (para ser elegible al plan Free).
+  * Una cuenta gratuita en CurseForge (console.curseforge.com).
+
+Si te faltara alguna herramienta, se instala con winget:
+  winget install Hashicorp.Terraform
+  winget install Amazon.AWSCLI
+
+Verificar:
+  terraform version
+  aws --version
+
+--------------------------------------------------------------------------------
+ 3. CREAR LA CUENTA DE AWS (PLAN FREE)
+--------------------------------------------------------------------------------
+
+ 1. Ve a https://aws.amazon.com/free/ y pulsa "Create a free account".
+ 2. Usa un correo que NUNCA hayas usado en AWS (la cuenta debe ser nueva).
+ 3. Cuando te pregunten por el plan, elige "FREE PLAN" (plan gratuito).
+    NO elijas "Paid plan": si lo haces, se te cobra desde el primer dia.
+ 4. AWS puede pedir una tarjeta para verificar identidad. No cobra mientras
+    estes en el plan Free; solo se usa para validar.
+ 5. Termina la verificacion (telefono/correo) y entra a la consola.
+ 6. Activa MFA en la cuenta root:
+    Consola -> tu nombre (arriba derecha) -> Security credentials ->
+    Multi-factor authentication (MFA) -> Activar.
+ 7. Revisa tus creditos:
+    Consola -> Billing and Cost Management -> Credits (o Home -> "Free plan").
+    Deberias ver USD 100 iniciales (y actividades para ganar USD 100 mas).
+
+Crear un presupuesto de aviso (recomendado):
+  Consola -> Billing -> Budgets -> Create budget.
+  * Tipo: Cost budget (o "Zero-spend" si solo quieres avisos).
+  * Monto: USD 20.
+  * Alertas: 80% y 100% a tu correo.
+  En el plan Free no deberia cobrarte, pero asi te enteras si algo se sale
+  de control (por ejemplo, una instancia que no se apaga).
+
+--------------------------------------------------------------------------------
+ 4. CREAR LA API KEY DE CURSEFORGE
+--------------------------------------------------------------------------------
+
+La imagen de Docker que usamos descarga el modpack automaticamente. Para eso
+necesita una API key gratuita de CurseForge.
+
+ 1. Entra a https://console.curseforge.com
+ 2. Inicia sesion con tu cuenta de CurseForge.
+ 3. Ve a "API Keys" -> "Create API Key".
+ 4. Ponle un nombre (ej: minecraft-aws) y crea la key.
+ 5. Copia la key. Empieza con algo asi como: $2a$10$...
+    Guardala como un secreto; no la publiques.
+
+En esta implementacion la key YA esta puesta en:
+  terraform/terraform.tfvars   ->   cf_api_key = "..."
+
+Si generas una nueva key (recomendado por haberla compartido), reemplaza ese
+valor y vuelve a aplicar Terraform (ver seccion 7 y 13).
+
+--------------------------------------------------------------------------------
+ 5. CONFIGURAR AWS CLI EN TU PC
+--------------------------------------------------------------------------------
+
+Terraform necesita credenciales para crear recursos. Lo mas simple para un
+laboratorio personal es un usuario IAM con permisos de administrador.
+
+ 1. En la consola de AWS: IAM -> Users -> Create user.
+ 2. Nombre: terraform-admin. Marca "Provide user access to the console" solo si
+    quieres; para CLI no es necesario.
+ 3. Permisos: "Attach policies directly" -> marca AdministratorAccess.
+    (En un entorno real usarias permisos minimos; aqui simplificamos.)
+ 4. Crea el usuario -> Security credentials -> Access keys ->
+    "Create access key" -> "Command Line Interface (CLI)".
+ 5. Copia Access Key ID y Secret Access Key.
+
+En PowerShell:
+  aws configure
+    AWS Access Key ID:     (pega tu access key)
+    AWS Secret Access Key: (pega tu secret key)
+    Default region name:   us-east-1
+    Default output format: json
+
+Verifica que funciona:
+  aws sts get-caller-identity
+
+Debe mostrarte tu Account, UserId y Arn. Si falla, revisa las credenciales.
+
+NOTA: En este momento las credenciales configuradas en tu PC NO son validas
+(aws sts get-caller-identity devuelve InvalidClientTokenId). Configuralas
+antes de ejecutar terraform apply.
+
+--------------------------------------------------------------------------------
+ 6. ESTRUCTURA DEL PROYECTO
+--------------------------------------------------------------------------------
+
+Carpeta: C:\Users\TenDo\Desktop\Guia Host Minecraft
+
+Guia Host Minecraft\
+|-- Guia-Servidor-Minecraft-AWS.txt   <- esta guia
+|-- .gitignore                        <- evita subir secretos
+|-- terraform\
+|   |-- versions.tf                   <- versiones de Terraform/proveedores
+|   |-- variables.tf                  <- variables configurables
+|   |-- main.tf                       <- recursos AWS (VPC, EC2, EBS, S3, IAM, SG, EIP)
+|   |-- outputs.tf                    <- salidas (IP, comando SSM, bucket)
+|   |-- user_data.sh.tftpl            <- script de arranque del servidor
+|   |-- terraform.tfvars              <- CONFIGURACION + API KEY (SECRETO)
+|   |-- terraform.tfvars.example      <- plantilla sin secretos
+|   +-- .terraform.lock.hcl           <- versiones fijadas de proveedores
++-- scripts\
+    |-- start-server.ps1              <- enciende la instancia
+    |-- stop-server.ps1               <- backup + apagado ordenado
+    +-- backup-now.ps1                <- backup manual a S3
+
+Que hace cada pieza de Terraform:
+  * versions.tf / variables.tf: configuracion base.
+  * main.tf:
+      - Crea una VPC propia con subred publica e Internet Gateway (sin NAT
+        ni balanceador = sin costos extra).
+      - Crea el Security Group (25565 TCP y 24454 UDP).
+      - Crea un rol IAM para que la instancia lea secretos y suba backups.
+      - Crea la instancia EC2 con Ubuntu 24.04 y disco gp3 cifrado.
+      - Crea y monta el volumen EBS de datos (el mundo vive ahi).
+      - Crea la IP elastica y la asocia.
+      - Crea el bucket S3 de backups y guarda los secretos en SSM.
+  * user_data.sh.tftpl:
+      - Instala Docker, AWS CLI y el agente SSM.
+      - Monta el volumen de datos en /opt/minecraft.
+      - Escribe docker-compose.yaml con el modpack.
+      - Crea el servicio systemd "minecraft".
+      - Crea el auto-apagado por inactividad y el backup diario.
+  * outputs.tf: te dice la IP, el ID y como conectarte.
+
+Revisa terraform/terraform.tfvars. Valores importantes:
+  instance_type    = "t3.xlarge"      (16 GB; usa t3.large si quieres gastar menos)
+  server_memory    = "10G"            (RAM de Java; deja el resto al sistema)
+  cf_slug          = "cobbleverse-cobblemon"
+  max_players      = 5
+  idle_minutes     = 30               (apaga tras 30 min sin jugadores)
+  eip_enabled      = true             (IP fija; cuesta ~USD 3.6/mes)
+  enable_ssh       = false            (administramos por SSM, sin abrir SSH)
+
+--------------------------------------------------------------------------------
+ 7. DESPLEGAR CON TERRAFORM
+--------------------------------------------------------------------------------
+
+Abre PowerShell y ejecuta (ojo con las comillas por los espacios):
+
+  cd "C:\Users\TenDo\Desktop\Guia Host Minecraft\terraform"
+
+  terraform init
+  terraform validate
+  terraform plan
+  terraform apply
+
+  * init descarga el proveedor de AWS (~1-2 min).
+  * plan te muestra lo que se creara. Debe decir "Plan: X to add".
+  * apply pide confirmacion: escribe  yes  y Enter.
+
+Tiempo de apply: 3-5 minutos. Al final veras salidas como:
+  instance_id     = "i-0123456789abcdef0"
+  public_ip       = "54.xx.xx.xx"
+  server_address  = "54.xx.xx.xx:25565"
+  backup_bucket   = "mc-server-backups-xxxxxxxx"
+  ssm_command     = "aws ssm start-session --target i-... --region us-east-1"
+
+Guarda esa IP: es la direccion del servidor.
+
+--------------------------------------------------------------------------------
+ 8. PRIMER ARRANQUE Y VERIFICACION
+--------------------------------------------------------------------------------
+
+La instancia arranca y descarga el modpack automaticamente. El primer arranque
+puede tardar 10-25 minutos (Docker + ~390 MB de mods + generacion de mundo).
+
+Conectate a la instancia (sin SSH, usando SSM Session Manager):
+
+  aws ssm start-session --target <instance_id> --region us-east-1
+
+Dentro de la instancia ejecuta:
+
+  sudo systemctl status minecraft
+  sudo docker ps
+  sudo docker logs -f mc
+
+  * "docker ps" debe mostrar el contenedor "mc" en estado Up.
+  * En los logs busca lineas como:
+        "Starting minecraft server version 1.21.1"
+        "Done (XXs)! For help, type help"
+        "RCON running on 0.0.0.0:25575"
+    Cuando veas "Done", ya puedes entrar a jugar.
+
+  * Para salir de la sesion SSM escribe:  exit
+
+Si algo falla, revisa la seccion 14 (Solucion de problemas).
+
+--------------------------------------------------------------------------------
+ 9. CONECTARSE A JUGAR
+--------------------------------------------------------------------------------
+
+Todos los jugadores (incluido tu) deben usar EXACTAMENTE el mismo modpack y
+version que el servidor:
+
+ 1. Instala la app de CurseForge (https://www.curseforge.com/download/app).
+ 2. Busca "COBBLEVERSE - Pokemon Adventure [Cobblemon]".
+ 3. Instala la version que corresponda a Minecraft 1.21.1 (Fabric).
+    Si el servidor se actualizo, usa la misma version que muestre el servidor.
+ 4. Abre Minecraft con ese perfil.
+ 5. Multijugador -> Agregar servidor -> Direccion:  <public_ip>:25565
+ 6. Entra. La primera conexion puede tardar por la generacion de chunks.
+
+Si aparece "Incompatible mod set" o "mod rejections", casi siempre es porque
+alguien tiene otra version del modpack o del loader. Todos deben igualar la
+version del servidor.
+
+Administrar jugadores (dentro de la instancia, por SSM):
+
+  sudo docker exec mc rcon-cli list
+  sudo docker exec mc rcon-cli op TuUsuario
+  sudo docker exec mc rcon-cli whitelist add TuUsuario
+  sudo docker exec mc rcon-cli whitelist on
+  sudo docker exec mc rcon-cli say Hola a todos
+  sudo docker exec mc rcon-cli stop        (detiene el server ordenadamente)
+
+Tambien puedes editar archivos en /opt/minecraft/data:
+  server.properties, ops.json, whitelist.json
+Despues de editarlos, reinicia:
+  sudo systemctl restart minecraft
+
+--------------------------------------------------------------------------------
+10. ENCENDER, APAGAR Y AUTO-APAGADO
+--------------------------------------------------------------------------------
+
+AUTO-APAGADO POR INACTIVIDAD (ya configurado):
+  * Cada 5 minutos se consulta cuantos jugadores hay por RCON.
+  * Si hay 0 jugadores durante 30 minutos seguidos:
+      - Hace un backup a S3.
+      - Detiene el servidor de forma ordenada.
+      - Apaga la instancia EC2 (deja de cobrar computo).
+  * Es normal que la instancia se apague sola si nadie juega.
+
+ENCENDER:
+  Opcion A (script):
+    cd "C:\Users\TenDo\Desktop\Guia Host Minecraft"
+    powershell -ExecutionPolicy Bypass -File .\scripts\start-server.ps1
+  Opcion B (manual):
+    aws ec2 start-instances --instance-ids <instance_id> --region us-east-1
+  La IP NO cambia gracias a la IP elastica.
+  Espera 2-5 minutos a que el servicio arranque y cargue el mundo.
+
+APAGAR ORDENADAMENTE (hace backup y guarda el mundo):
+    cd "C:\Users\TenDo\Desktop\Guia Host Minecraft"
+    powershell -ExecutionPolicy Bypass -File .\scripts\stop-server.ps1
+  El script usa SSM para: backup -> systemctl stop minecraft -> shutdown.
+  Si SSM no responde, hace un apagado directo de EC2.
+
+NOTA: apagar la instancia detiene el cobro de computo, pero el disco EBS y la
+IP elastica se siguen cobrando (pocos dolares al mes).
+
+--------------------------------------------------------------------------------
+11. BACKUPS Y RESTAURACION
+--------------------------------------------------------------------------------
+
+Backups automaticos:
+  * Todos los dias a las 06:00 UTC (01:00 Colombia aprox) se sube un .tar.gz
+    del mundo y configs a S3:  s3://<bucket>/worlds/AAAAmmdd-HHMMSS.tar.gz
+  * Se conservan 14 dias (configurable en main.tf, regla de ciclo de vida).
+  * Incluye: world, world_nether, world_the_end, config, ops.json,
+    whitelist.json, server.properties y bans.
+
+Backup manual:
+    cd "C:\Users\TenDo\Desktop\Guia Host Minecraft"
+    powershell -ExecutionPolicy Bypass -File .\scripts\backup-now.ps1
+
+Ver backups desde tu PC:
+    aws s3 ls s3://<backup_bucket>/worlds/ --region us-east-1
+
+Descargar un backup a tu PC:
+    aws s3 cp s3://<backup_bucket>/worlds/<archivo>.tar.gz "C:\Users\TenDo\Desktop\backup-mundo.tar.gz" --region us-east-1
+
+RESTAURAR un backup (dentro de la instancia, por SSM):
+    sudo systemctl stop minecraft
+    aws s3 cp s3://<bucket>/worlds/<archivo>.tar.gz /tmp/restore.tar.gz --region us-east-1
+    cd /opt/minecraft/data
+    sudo tar xzf /tmp/restore.tar.gz
+    sudo systemctl start minecraft
+
+Recomendacion: antes de actualizar el modpack o hacer cambios grandes, corre
+backup-now.ps1 y ademas descarga una copia a tu PC.
+
+--------------------------------------------------------------------------------
+12. ADMINISTRACION Y COMANDOS UTILES
+--------------------------------------------------------------------------------
+
+Entrar a la instancia:
+  aws ssm start-session --target <instance_id> --region us-east-1
+
+Estado/servicio:
+  sudo systemctl status minecraft
+  sudo systemctl restart minecraft
+  sudo systemctl stop minecraft
+  sudo systemctl start minecraft
+
+Logs:
+  sudo docker logs -f mc
+  sudo docker logs --tail 200 mc
+  sudo journalctl -u minecraft -n 100
+
+Consola del juego (RCON):
+  sudo docker exec mc rcon-cli list
+  sudo docker exec mc rcon-cli say Mensaje
+  sudo docker exec mc rcon-cli op Jugador
+  sudo docker exec mc rcon-cli whitelist add Jugador
+  sudo docker exec mc rcon-cli whitelist on
+
+Ver uso de memoria/CPU:
+  free -h
+  top
+  df -h /opt/minecraft
+
+Cambiar tipo de instancia (mas CPU/RAM):
+  Edita instance_type en terraform/terraform.tfvars y ejecuta terraform apply.
+  Terraform detiene/enciende la instancia y el volumen de datos se reutiliza
+  (el mundo NO se pierde).
+
+Cambiar RAM de Java, jugadores o dificultad:
+  Esos valores se escriben en /opt/minecraft/compose.yaml la primera vez.
+  Para cambiarlos, entra por SSM, edita el archivo y reinicia:
+      sudo nano /opt/minecraft/compose.yaml
+      sudo systemctl restart minecraft
+  OJO: no asignes a MEMORY toda la RAM de la instancia; deja 2-4 GB al sistema.
+
+--------------------------------------------------------------------------------
+13. COSTOS, CREDITOS Y CONTROL
+--------------------------------------------------------------------------------
+
+Revisar creditos y gasto:
+  Consola -> Billing and Cost Management -> Credits / Bills.
+  Consola -> Cost Explorer (filtra por servicio EC2, EBS, S3).
+
+Consejos para que duren los USD 200:
+  * Deja el auto-apagado en 30 min (o bajalo a 15).
+  * Apaga manualmente cuando terminen de jugar (stop-server.ps1).
+  * No dejes la instancia 24/7.
+  * Reduce la retencion de backups si pesan mucho.
+  * Opcional: use_spot = true en terraform.tfvars (hasta ~70% mas barato),
+    pero la instancia puede interrumpirse; el volumen y los backups protegen
+    el mundo.
+
+Cambiar de instancia para ahorrar:
+  * t3.large  (8 GB, 2 vCPU): mas barato, suficiente para 1-3 jugadores.
+  * t3.xlarge (16 GB, 4 vCPU): recomendado para 5 jugadores y 120 mods.
+
+Si ves lag con t3 (creditos de CPU):
+  * Cambia a una instancia no burstable: m7i-flex.xlarge o c7i-flex.xlarge
+    (edita instance_type en terraform.tfvars y aplica).
+  * O baja VIEW_DISTANCE/SIMULATION_DISTANCE en compose (ya estan en 8/6).
+
+--------------------------------------------------------------------------------
+14. SOLUCION DE PROBLEMAS
+--------------------------------------------------------------------------------
+
+Problema: no puedo conectarme / "Connection refused".
+  * Verifica que la instancia este "running".
+  * Confirma la IP en: terraform output public_ip
+  * Espera a ver "Done" en los logs.
+  * El Security Group ya abre 25565/TCP; si cambiaste algo, revisalo.
+
+Problema: "Incompatible mod set" / "mod rejections".
+  * Todos deben usar la misma version del modpack Cobbleverse y Fabric 1.21.1.
+  * Actualiza el modpack en el cliente a la version exacta del servidor.
+
+Problema: OutOfMemoryError / el servidor se cae al cargar mods.
+  * Sube server_memory (ej: "12G") o usa una instancia con mas RAM.
+  * No asignes toda la RAM de la instancia a Java: deja 2-4 GB al sistema.
+
+Problema: "Can't keep up" / lag constante.
+  * Puede ser CPU. Cambia a m7i-flex.xlarge o c7i-flex.xlarge.
+  * Baja VIEW_DISTANCE a 6 y SIMULATION_DISTANCE a 4-5.
+
+Problema: la descarga de CurseForge falla (403, "invalid API key").
+  * La API key es invalida o fue rotada. Genera una nueva y actualiza
+    terraform.tfvars, luego:
+        terraform apply
+        (reinicia el servidor: sudo systemctl restart minecraft)
+
+Problema: SSM no conecta.
+  * Espera 2-3 min tras el arranque (el agente se registra).
+  * Verifica que la instancia tenga el rol IAM (lo crea Terraform).
+  * Revisa: sudo systemctl status amazon-ssm-agent dentro de la instancia
+    (si tienes acceso por otro medio) o los logs de EC2.
+
+Problema: el volumen no se monto / el mundo "desaparecio".
+  * Entra por SSM y revisa: lsblk ; df -h ; sudo blkid -L minecraft
+  * El script reintenta hasta 5 minutos al arrancar. Si el volumen se adjunto
+    tarde, reinicia: sudo reboot
+  * El mundo esta en /opt/minecraft/data.
+
+Problema: la instancia se apaga sola.
+  * Es el auto-apagado por inactividad (30 min sin jugadores). Es normal.
+
+Problema: uso Spot y la instancia se interrumpio.
+  * Vuelve a encenderla con start-server.ps1. El volumen conserva el mundo.
+
+--------------------------------------------------------------------------------
+15. AL FINAL: EXPORTAR EL MUNDO Y DESTRUIR TODO
+--------------------------------------------------------------------------------
+
+IMPORTANTE: el plan Free se cierra a los 6 meses y borra los recursos. Antes de
+eso, saca tu mundo.
+
+ 1. Genera y descarga un ultimo backup:
+      powershell -ExecutionPolicy Bypass -File .\scripts\backup-now.ps1
+      aws s3 ls s3://<backup_bucket>/worlds/ --region us-east-1
+      aws s3 cp s3://<backup_bucket>/worlds/<ultimo>.tar.gz "C:\Users\TenDo\Desktop\mundo-final.tar.gz" --region us-east-1
+
+ 2. Destruye la infraestructura:
+      cd "C:\Users\TenDo\Desktop\Guia Host Minecraft\terraform"
+      terraform destroy
+    Escribe  yes  al confirmar.
+    Esto elimina EC2, EBS, IP elastica y el bucket S3 (force_destroy = true).
+    Por eso el paso 1 es obligatorio si quieres conservar el mundo.
+
+ 3. Verifica en la consola que no queden instancias, volumenes ni IPs.
+    (EC2 -> Instances / Volumes / Elastic IPs; S3 -> Buckets).
+
+ 4. Rota/elimina la API key de CurseForge usada.
+
+ 5. Borra los archivos locales con secretos si ya no los necesitas:
+      terraform.tfstate, terraform.tfstate.backup, terraform.tfvars
+
+--------------------------------------------------------------------------------
+16. ANEXO: VARIABLES DE TERRAFORM
+--------------------------------------------------------------------------------
+
+aws_region         us-east-1                 Region de AWS
+project_name       mc-server                 Prefijo de nombres
+instance_type      t3.xlarge                 Tipo de instancia (16 GB)
+server_memory      10G                       Heap de Java
+max_players        5                         Maximo de jugadores
+cf_slug            cobbleverse-cobblemon     Slug del modpack en CurseForge
+cf_api_key         (secreto)                 API key de CurseForge
+idle_minutes       30                        Minutos sin jugadores para apagar
+data_volume_size   50                        GB del volumen de datos
+use_spot           false                     Instancia Spot (mas barata, interrumpible)
+eip_enabled        true                      IP elastica fija
+enable_ssh         false                     Abrir puerto 22
+admin_cidr         0.0.0.0/0                 CIDR para SSH (si enable_ssh)
+key_name           ""                        Key Pair EC2 para SSH (opcional)
+backup_bucket_name ""                        Nombre del bucket (auto si vacio)
+
+--------------------------------------------------------------------------------
+17. ANEXO: COMANDOS RAPIDOS (CHEATSHEET)
+--------------------------------------------------------------------------------
+
+Desplegar:
+  cd "C:\Users\TenDo\Desktop\Guia Host Minecraft\terraform"
+  terraform init
+  terraform apply
+
+Ver salidas:
+  terraform output
+  terraform output -raw server_address
+
+Encender:
+  powershell -ExecutionPolicy Bypass -File "C:\Users\TenDo\Desktop\Guia Host Minecraft\scripts\start-server.ps1"
+
+Apagar:
+  powershell -ExecutionPolicy Bypass -File "C:\Users\TenDo\Desktop\Guia Host Minecraft\scripts\stop-server.ps1"
+
+Backup manual:
+  powershell -ExecutionPolicy Bypass -File "C:\Users\TenDo\Desktop\Guia Host Minecraft\scripts\backup-now.ps1"
+
+Entrar a la instancia:
+  aws ssm start-session --target <instance_id> --region us-east-1
+
+Ver logs del servidor:
+  sudo docker logs -f mc
+
+Listar jugadores:
+  sudo docker exec mc rcon-cli list
+
+Reiniciar servidor:
+  sudo systemctl restart minecraft
+
+Destruir todo:
+  terraform destroy
+
+--------------------------------------------------------------------------------
+FIN DE LA GUIA
+--------------------------------------------------------------------------------
+
+Si algo no coincide con tu consola (AWS cambia la interfaz con frecuencia),
+busca la opcion equivalente por nombre: "Free plan", "Credits", "Budgets",
+"API Keys", "Security credentials", "Session Manager".

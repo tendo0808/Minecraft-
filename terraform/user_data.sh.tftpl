@@ -1,0 +1,253 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# Bootstrap idempotente del servidor de Minecraft (Ubuntu 24.04)
+# Generado por Terraform. Los tokens @@...@@ se reemplazan antes de enviarse.
+# ---------------------------------------------------------------------------
+set -uo pipefail
+
+PROJECT="@@PROJECT@@"
+REGION="@@REGION@@"
+BUCKET="@@BUCKET@@"
+CF_SLUG="@@CF_SLUG@@"
+MEMORY="@@MEMORY@@"
+MAX_PLAYERS="@@MAX_PLAYERS@@"
+IDLE_MINUTES="@@IDLE_MINUTES@@"
+
+exec > >(tee -a /var/log/mc-setup.log) 2>&1
+echo "===== Inicio de bootstrap $(date -u) ====="
+
+export DEBIAN_FRONTEND=noninteractive
+
+# --- Paquetes base ---------------------------------------------------------
+apt-get update -y
+apt-get install -y ca-certificates curl unzip jq cron docker.io docker-compose-v2
+
+systemctl enable --now docker
+systemctl enable --now cron
+
+# --- AWS CLI v2 (para SSM y backups a S3) -----------------------------------
+if ! command -v aws >/dev/null 2>&1; then
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+  unzip -q -o /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install --update || true
+fi
+
+# --- Agente SSM (Session Manager, sin abrir SSH) ----------------------------
+if ! command -v amazon-ssm-agent >/dev/null 2>&1; then
+  curl -fsSL "https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/debian_amd64/amazon-ssm-agent.deb" -o /tmp/ssm.deb
+  dpkg -i /tmp/ssm.deb || apt-get -f install -y
+fi
+systemctl enable --now amazon-ssm-agent || true
+
+# --- Volumen EBS de datos ---------------------------------------------------
+# Busca el disco adicional (sin particiones, sin filesystem o con label minecraft).
+mkdir -p /opt/minecraft
+DATA_DEV=""
+ROOT_SRC=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+ROOT_DISK=""
+if [ -n "$ROOT_SRC" ]; then
+  ROOT_PK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n1 || true)
+  if [ -n "$ROOT_PK" ]; then ROOT_DISK="/dev/$ROOT_PK"; else ROOT_DISK="$ROOT_SRC"; fi
+fi
+
+for attempt in $(seq 1 60); do
+  DATA_DEV=""
+  for dev in $(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+    [ "$dev" = "$ROOT_DISK" ] && continue
+    CHILDREN=$(lsblk -nrno NAME "$dev" 2>/dev/null | grep -v "^$(basename "$dev")$" | wc -l)
+    [ "$CHILDREN" -gt 0 ] && continue
+    LABEL=$(blkid -o value -s LABEL "$dev" 2>/dev/null || true)
+    FS=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+    if [ "$LABEL" = "minecraft" ]; then DATA_DEV="$dev"; break; fi
+    if [ -z "$FS" ]; then DATA_DEV="$dev"; break; fi
+  done
+  [ -n "$DATA_DEV" ] && break
+  echo "Esperando volumen de datos... intento $attempt/60"
+  sleep 5
+done
+
+if [ -n "$DATA_DEV" ]; then
+  if ! blkid -L minecraft >/dev/null 2>&1; then
+    echo "Formateando $DATA_DEV como ext4 (label minecraft)"
+    mkfs.ext4 -F -L minecraft "$DATA_DEV"
+  fi
+  if ! mountpoint -q /opt/minecraft; then
+    mount -L minecraft /opt/minecraft
+  fi
+  grep -q 'LABEL=minecraft' /etc/fstab || echo 'LABEL=minecraft /opt/minecraft ext4 defaults,nofail,noatime 0 2' >> /etc/fstab
+  echo "Volumen de datos montado en /opt/minecraft"
+else
+  echo "ADVERTENCIA: no se encontro el volumen de datos. Se usara el disco raiz."
+fi
+
+mkdir -p /opt/minecraft/data
+
+# --- Secretos desde SSM ------------------------------------------------------
+CF_KEY=$(aws ssm get-parameter --region "$REGION" --name "/$PROJECT/curseforge_api_key" --with-decryption --query Parameter.Value --output text 2>/dev/null || true)
+RCON_PW=$(aws ssm get-parameter --region "$REGION" --name "/$PROJECT/rcon_password" --with-decryption --query Parameter.Value --output text 2>/dev/null || true)
+
+if [ -z "$CF_KEY" ] || [ "$CF_KEY" = "None" ]; then
+  echo "ERROR: no se pudo leer la API key de CurseForge desde SSM."
+fi
+
+# --- docker-compose ----------------------------------------------------------
+cat > /opt/minecraft/.env <<ENVEOF
+CF_API_KEY='$CF_KEY'
+RCON_PASSWORD='$RCON_PW'
+ENVEOF
+chmod 600 /opt/minecraft/.env
+
+cat > /opt/minecraft/compose.yaml <<'COMPOSEEOF'
+services:
+  mc:
+    image: itzg/minecraft-server:java21
+    container_name: mc
+    tty: true
+    stdin_open: true
+    ports:
+      - "25565:25565"
+      - "24454:24454/udp"
+    environment:
+      EULA: "TRUE"
+      TYPE: "AUTO_CURSEFORGE"
+      CF_SLUG: "@@CF_SLUG@@"
+      CF_API_KEY: ${CF_API_KEY}
+      MEMORY: "@@MEMORY@@"
+      USE_AIKAR_FLAGS: "true"
+      ENABLE_RCON: "true"
+      RCON_PASSWORD: ${RCON_PASSWORD}
+      MAX_PLAYERS: "@@MAX_PLAYERS@@"
+      VIEW_DISTANCE: "8"
+      SIMULATION_DISTANCE: "6"
+      ONLINE_MODE: "true"
+      DIFFICULTY: "normal"
+      MOTD: "Servidor de la banda - 120 mods"
+      TZ: "UTC"
+    volumes:
+      - /opt/minecraft/data:/data
+    restart: unless-stopped
+    stop_grace_period: 90s
+COMPOSEEOF
+
+# --- Servicio systemd --------------------------------------------------------
+cat > /etc/systemd/system/minecraft.service <<'UNITEOF'
+[Unit]
+Description=Minecraft server (docker compose)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/minecraft
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose down
+TimeoutStartSec=0
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+# --- Script de backup --------------------------------------------------------
+cat > /usr/local/bin/mc-backup.sh <<'BACKUPEOF'
+#!/bin/bash
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+BUCKET="@@BUCKET@@"
+REGION="@@REGION@@"
+TS=$(date -u +%Y%m%d-%H%M%S)
+OUT="/tmp/mc-backup-$TS.tar.gz"
+cd /opt/minecraft/data || exit 1
+
+RUNNING=false
+if docker ps --format '{{.Names}}' | grep -qx mc; then RUNNING=true; fi
+if $RUNNING; then
+  docker exec mc rcon-cli save-off || true
+  docker exec mc rcon-cli save-all flush || true
+  sleep 5
+fi
+
+FILES=""
+for f in world world_nether world_the_end config ops.json whitelist.json server.properties banned-ips.json banned-players.json; do
+  [ -e "$f" ] && FILES="$FILES $f"
+done
+if [ -n "$FILES" ]; then
+  tar czf "$OUT" $FILES
+fi
+
+if $RUNNING; then
+  docker exec mc rcon-cli save-on || true
+fi
+
+if [ -s "$OUT" ]; then
+  aws s3 cp "$OUT" "s3://$BUCKET/worlds/$TS.tar.gz" --region "$REGION" && rm -f "$OUT"
+fi
+BACKUPEOF
+chmod +x /usr/local/bin/mc-backup.sh
+
+# --- Script de auto-apagado por inactividad ---------------------------------
+cat > /usr/local/bin/mc-idle-check.sh <<'IDLEEOF'
+#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/opt/minecraft/.idle_zero_since
+IDLE_MIN=@@IDLE_MINUTES@@
+
+if ! docker ps --format '{{.Names}}' | grep -qx mc; then exit 0; fi
+OUT=$(docker exec mc rcon-cli list 2>/dev/null || true)
+COUNT=$(echo "$OUT" | sed -n 's/.*There are \([0-9]\+\) of a max.*/\1/p')
+[ -z "$COUNT" ] && exit 0
+NOW=$(date +%s)
+
+if [ "$COUNT" -eq 0 ]; then
+  if [ ! -f "$STATE" ]; then echo "$NOW" > "$STATE"; fi
+  SINCE=$(cat "$STATE")
+  if [ $((NOW - SINCE)) -ge $((IDLE_MIN * 60)) ]; then
+    /usr/local/bin/mc-backup.sh || true
+    rm -f "$STATE"
+    logger "mc-idle: $IDLE_MIN minutos sin jugadores. Apagando instancia."
+    systemctl stop minecraft.service || true
+    shutdown -h now
+  fi
+else
+  rm -f "$STATE"
+fi
+IDLEEOF
+chmod +x /usr/local/bin/mc-idle-check.sh
+
+# --- Unidades systemd para el chequeo de inactividad ------------------------
+cat > /etc/systemd/system/mc-idle-check.service <<'IDLESVCEOF'
+[Unit]
+Description=Check idle Minecraft players
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mc-idle-check.sh
+IDLESVCEOF
+
+cat > /etc/systemd/system/mc-idle-check.timer <<'IDLETIMEREOF'
+[Unit]
+Description=Run idle check every 5 minutes
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+AccuracySec=1min
+[Install]
+WantedBy=timers.target
+IDLETIMEREOF
+
+# --- Backup diario -----------------------------------------------------------
+cat > /etc/cron.d/mc-backup <<'CRONEOF'
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 6 * * * root /usr/local/bin/mc-backup.sh >> /var/log/mc-backup.log 2>&1
+CRONEOF
+chmod 644 /etc/cron.d/mc-backup
+
+# --- Activar todo ------------------------------------------------------------
+systemctl daemon-reload
+systemctl enable minecraft.service
+systemctl enable --now mc-idle-check.timer
+systemctl start minecraft.service
+
+echo "===== Bootstrap finalizado $(date -u) ====="

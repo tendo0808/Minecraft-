@@ -1,0 +1,17 @@
+# Copia este archivo a terraform.tfvars y rellena los valores.
+# terraform.tfvars esta excluido de Git y es donde debes poner tu API key.
+
+aws_region       = "us-east-1"
+project_name     = "mc-server"
+instance_type    = "t3.xlarge"
+server_memory    = "10G"
+max_players      = 5
+cf_slug          = "cobbleverse-cobblemon"
+idle_minutes     = 30
+data_volume_size = 50
+use_spot         = false
+eip_enabled      = true
+enable_ssh       = false
+
+# No pongas comillas simples dentro del valor. La key de CurseForge empieza por $2a$10$
+cf_api_key = "PEGA_AQUI_TU_API_KEY"

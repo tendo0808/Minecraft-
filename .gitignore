@@ -1,0 +1,17 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+crash.log
+crash.*.log
+
+# Secretos: NUNCA subir estos
+terraform.tfvars
+*.auto.tfvars
+*.pem
+*.key
+
+# Sistema
+Thumbs.db
+.DS_Store
